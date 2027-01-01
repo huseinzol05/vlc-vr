@@ -46,6 +46,7 @@
 #endif
 
 #include <vlc_common.h>
+#include <vlc_atomic.h>
 #include <vlc_plugin.h>
 #include <vlc_vout_display.h>
 #include <vlc_opengl.h>
@@ -142,7 +143,7 @@ struct vout_display_sys_t
 
     picture_pool_t *pool;
     picture_t *current;
-    bool has_first_frame;
+    atomic_bool has_first_frame;
 
     vout_display_place_t place;
 
@@ -150,6 +151,8 @@ struct vout_display_sys_t
     video_format_t drawn_source;
     int drawn_mode;
     bool drawn_second_eye;
+    float drawn_lens;
+    bool prepared;        /* the textures hold a frame that is not due yet */
 
     /* Everything below: view_lock */
     vlc_mutex_t view_lock;
@@ -162,7 +165,7 @@ struct vout_display_sys_t
     bool second_eye;
     float lens_degrees;
     float speed;
-    char *uri;
+    char *uri;            /* written by the main thread only */
 
     struct vr_view { float yaw, pitch, fov; } now, want;
     vlc_viewpoint_t core; /* last viewpoint from VLC's core */
@@ -171,6 +174,8 @@ struct vout_display_sys_t
     mtime_t hold_from;    /* held keys turn the view from here on */
     mtime_t last_step;
     mtime_t last_draw;
+    mtime_t last_frame;   /* when the vout thread drew, and how often it does */
+    mtime_t frame_gap;
     mtime_t last_check;   /* vout thread only */
 
     /* For the debug log: how smooth it was. GL context lock */
@@ -301,6 +306,7 @@ static void SetMode(vout_display_t *vd, int mode)
 
     vlc_mutex_lock(&sys->view_lock);
     const bool was_flat = sys->mode == VR_OFF;
+    RememberMode(sys->uri, mode);
     sys->mode = mode;
     memset(sys->keys, 0, sizeof(sys->keys));
     if (was_flat)
@@ -309,7 +315,6 @@ static void SetMode(vout_display_t *vd, int mode)
     WakeView(sys);
     vlc_mutex_unlock(&sys->view_lock);
 
-    RememberMode(sys->uri, mode);
     var_SetInteger(vd->obj.libvlc, VR_CURRENT_VAR, mode);
     vout_OSDMessage((vout_thread_t *)vd->obj.parent, VOUT_SPU_CHANNEL_OSD,
                     "VR: %s", vr_mode_name(mode));
@@ -342,10 +347,12 @@ static void ApplyView(vout_display_t *vd)
     sys->last_draw = mdate();
     vlc_mutex_unlock(&sys->view_lock);
 
-    if (mode != sys->drawn_mode || second_eye != sys->drawn_second_eye) {
+    if (mode != sys->drawn_mode || second_eye != sys->drawn_second_eye
+     || shape.lens_degrees != sys->drawn_lens) {
         vout_display_opengl_SetVR(sys->vgl, &shape);
         sys->drawn_mode = mode;
         sys->drawn_second_eye = second_eye;
+        sys->drawn_lens = shape.lens_degrees;
     }
     vout_display_opengl_SetViewpoint(sys->vgl, &(vlc_viewpoint_t) {
         .yaw = view.yaw, .pitch = view.pitch, .roll = 0.f, .fov = view.fov });
@@ -415,11 +422,19 @@ static void *ViewThread(void *data)
             vlc_cond_timedwait(&sys->view_wait, &sys->view_lock, next);
             continue;
         }
+        /* A draw can take until the next screen refresh. Leave the last moment
+         * before a video frame to that frame, or it comes too late. */
+        const mtime_t due = sys->last_frame + sys->frame_gap;
+        const mtime_t date = mdate();
+        if (date > due - CLOCK_FREQ / 80 && date < due + CLOCK_FREQ / 200) {
+            vlc_cond_timedwait(&sys->view_wait, &sys->view_lock, due + CLOCK_FREQ / 200);
+            continue;
+        }
         vlc_mutex_unlock(&sys->view_lock);
 
         @autoreleasepool {
             if (vlc_gl_MakeCurrent(sys->gl) == VLC_SUCCESS) {
-                if (sys->has_first_frame) {
+                if (sys->has_first_frame && !sys->prepared) {
                     ApplyView(vd);
                     vout_display_opengl_Display(sys->vgl, &sys->drawn_source);
                     sys->extra_draws++;
@@ -429,8 +444,9 @@ static void *ViewThread(void *data)
         }
 
         vlc_mutex_lock(&sys->view_lock);
-        if (!sys->has_first_frame)
-            sys->last_draw = mdate();
+        /* Skipped: the vout thread draws in a moment */
+        if (sys->last_draw < next)
+            sys->last_draw = next;
     }
     vlc_mutex_unlock(&sys->view_lock);
     return NULL;
@@ -605,6 +621,7 @@ static int Open (vlc_object_t *this)
         if( unlikely( !sys->gl->sys ) )
         {
             vlc_object_release(sys->gl);
+            sys->gl = NULL;
             goto error;
         }
         glsys->locked_ctx = NULL;
@@ -711,9 +728,8 @@ void Close (vlc_object_t *this)
                                    waitUntilDone:NO];
 
         var_Destroy(vd->obj.parent, "macosx-glcontext");
-        if (sys->vgl != NULL)
+        if (sys->vgl != NULL && vlc_gl_MakeCurrent(sys->gl) == VLC_SUCCESS)
         {
-            vlc_gl_MakeCurrent(sys->gl);
             vout_display_opengl_Delete (sys->vgl);
             vlc_gl_ReleaseCurrent(sys->gl);
         }
@@ -760,6 +776,7 @@ static void PictureRender (vout_display_t *vd, picture_t *pic, subpicture_t *sub
     if (vlc_gl_MakeCurrent(sys->gl) == VLC_SUCCESS)
     {
         vout_display_opengl_Prepare (sys->vgl, pic, subpicture);
+        sys->prepared = true;
         vlc_gl_ReleaseCurrent(sys->gl);
     }
 }
@@ -778,7 +795,14 @@ static void PictureDisplay (vout_display_t *vd, picture_t *pic, subpicture_t *su
         sys->drawn_source.p_palette = NULL;
         vout_display_opengl_Display (sys->vgl, &sys->drawn_source);
         sys->has_first_frame = true;
+        sys->prepared = false;
         sys->frames++;
+
+        vlc_mutex_lock(&sys->view_lock);
+        const mtime_t date = mdate();
+        sys->frame_gap = VLC_CLIP(date - sys->last_frame, 0, CLOCK_FREQ / 10);
+        sys->last_frame = date;
+        vlc_mutex_unlock(&sys->view_lock);
         vlc_gl_ReleaseCurrent(sys->gl);
     }
     [sys->glView setVoutFlushing:NO];
@@ -972,17 +996,19 @@ static void OpenglSwap (vlc_gl_t *gl)
     GLint params[] = { 1 };
     CGLSetParameter ([[self openGLContext] CGLContextObj], kCGLCPSwapInterval, params);
 
-    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
-                                                      object:[NSApplication sharedApplication]
-                                                       queue:nil
-                                                  usingBlock:^(NSNotification *notification) {
-                                                      [self performSelectorOnMainThread:@selector(reshape)
-                                                                             withObject:nil
-                                                                          waitUntilDone:NO];
-                                                  }];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(screenChanged:)
+                                                 name:NSApplicationDidChangeScreenParametersNotification
+                                               object:nil];
 
     [self setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
     return self;
+}
+
+- (void)screenChanged:(NSNotification *)notification
+{
+    VLC_UNUSED(notification);
+    [self reshape];
 }
 
 - (void)dealloc
@@ -1356,11 +1382,10 @@ static void OpenglSwap (vlc_gl_t *gl)
         if (sys && uri && (!sys->uri || strcmp(uri, sys->uri))) {
             float lens;
             const int mode = ChooseMode(vd, uri, name, &lens);
+            vlc_mutex_lock(&sys->view_lock);
             free(sys->uri);
             sys->uri = uri;
             uri = NULL;
-
-            vlc_mutex_lock(&sys->view_lock);
             sys->mode = mode;
             sys->lens_degrees = lens;
             sys->second_eye = false;

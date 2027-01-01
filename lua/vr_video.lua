@@ -1,7 +1,9 @@
---[[ VR Video: the menu of vlc-vr (VLC > Extensions > VR Video).
+--[[ VR Video: the layout window of vlc-vr (VLC > Extensions > VR Video).
 
 Lua cannot change the picture or read keys in VLC, so the work is done by
-libvrview_plugin.dylib. This menu only tells it which layout to use. ]]
+libvrview_plugin.dylib. This window only tells it which layout to
+use. It is a window and not a submenu because VLC for macOS does not keep the
+submenus of extensions up to date. ]]
 
 local modes = { -- the numbers are those of src/vr_mode.h
   { 2, "180 side by side" },
@@ -24,30 +26,39 @@ function descriptor()
     description = "Watch VR180 and 360 video on a normal screen. Arrow keys look "
       .. "around, + and - zoom, 0 looks ahead again, V changes the layout, "
       .. "B changes the eye.",
-    capabilities = { "menu" },
+    capabilities = {},
   }
 end
 
-function activate() end
-function deactivate() end
+local dialog
+
+local function choose(mode)
+  vlc.var.set(vlc.object.libvlc(), "vr-request", mode)
+  vlc.deactivate() -- closes the window, so the arrow keys go to the video again
+end
+
+function activate()
+  local current = vlc.var.get(vlc.object.libvlc(), "vr-current")
+  dialog = vlc.dialog("VR Video")
+  if not current or current == 0 then
+    dialog:add_label("Play a VR video first, then open this window again.", 1, 1)
+    dialog:add_button("Close", vlc.deactivate, 1, 2)
+  else
+    dialog:add_label("How is this video made? (V in the video steps through these)", 1, 1)
+    for i, mode in ipairs(modes) do
+      local mark = mode[1] == current and "> " or ""
+      dialog:add_button(mark .. mode[2], function() choose(mode[1]) end, 1, i + 1)
+    end
+  end
+  dialog:show()
+end
+
+function deactivate()
+  if dialog then
+    dialog:delete()
+    dialog = nil
+  end
+end
+
 function close() vlc.deactivate() end
 function meta_changed() end
-
-function menu()
-  local names = {}
-  for i, mode in ipairs(modes) do names[i] = mode[2] end
-  return names
-end
-
-function trigger_menu(id)
-  local libvlc = vlc.object.libvlc()
-  local current = vlc.var.get(libvlc, "vr-current")
-  if not current or current == 0 then
-    vlc.msg.warn("no VR output: play a video first, or install libvrview_plugin.dylib")
-    if vlc.object.vout() then
-      vlc.osd.message("VR: this video does not use the VR plugin", nil, "top-right", 3000000)
-    end
-    return
-  end
-  vlc.var.set(libvlc, "vr-request", modes[id][1])
-end

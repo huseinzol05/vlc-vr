@@ -26,9 +26,9 @@ if [ -n "$other" ] && [ "$other" != "$dir" ]; then
 fi
 
 mkdir -p "$dir" "$(dirname "$agent")" "$(dirname "$menu")"
-# A new file, not new bytes in the old one: a running VLC has that one mapped
-rm -f "$dir/libvrview_plugin.dylib"
-cp build/plugins/libvrview_plugin.dylib "$dir/"
+# Swapped in one step, so a running VLC keeps the file it has mapped
+cp build/plugins/libvrview_plugin.dylib "$dir/.new"
+mv -f "$dir/.new" "$dir/libvrview_plugin.dylib"
 cp lua/vr_video.lua "$menu"
 
 cat > "$agent" <<PLIST

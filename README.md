@@ -4,6 +4,10 @@ Watch VR180 and 360 video in VLC on a normal Mac screen. A VR180 file looks
 like two bulging half spheres in VLC; this plugin shows the scene as if you
 stood in it, and the keyboard turns your head.
 
+![Left: a fisheye VR180 file in plain VLC, two round pictures. Right: the same file with vlc-vr, looking a little to the right.](docs/before-after.png)
+
+Left: the file in plain VLC. Right: with vlc-vr, after pressing →.
+
 | Key | Does |
 | --- | --- |
 | ← → ↑ ↓ | look around (tap for a small step, hold to keep turning) |
@@ -59,4 +63,8 @@ VLC options: `--vr-mode` (0 guess, 1 off, 2 to 9 a fixed layout) and
   output, and then V does nothing. Put `180` or `360` in the file name.
 - VLC 4 has other plugin interfaces and needs a port.
 
-LGPL 2.1 or later, like VLC.
+## License
+
+LGPL 2.1 or later, like VLC. `src/vrview.m` and `src/opengl` come from VLC
+3.0.24 by the VLC authors and VideoLAN, with changes. This project is not made
+or endorsed by VideoLAN.

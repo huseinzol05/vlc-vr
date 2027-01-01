@@ -24,6 +24,9 @@
  * You should have received a copy of the GNU Lesser General Public License
  * along with this program; if not, write to the Free Software Foundation,
  * Inc., 51 Franklin Street, Fifth Floor, Boston MA 02110-1301, USA.
+ *
+ * Changed in 2027 for vlc-vr: half sphere and fisheye meshes, choice of the eye,
+ * a viewport of its own for the subtitles. Search for "vlc-vr".
  *****************************************************************************/
 
 #ifndef VLC_OPENGL_VOUT_HELPER_H
